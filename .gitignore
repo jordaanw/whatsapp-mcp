@@ -59,3 +59,8 @@ prospect-api/Negotiator Playbook *.md
 prospect-api/named-tunnel-cutover.sh
 # Generated MCP bundle (uploaded to GitHub Releases, not tracked in git)
 *.mcpb
+
+# Operator-local pre-upgrade backups. Contain the operator's own message store
+# and built binaries; never push these.
+whatsapp-bridge/backups/
+.env.pre-recovery

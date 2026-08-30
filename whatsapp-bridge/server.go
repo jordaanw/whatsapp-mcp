@@ -22,12 +22,13 @@ type Server struct {
 	db         *sql.DB
 	bridge     *Bridge
 	backfiller *TranscriptBackfiller
+	abSyncer   *AddressBookSyncer
 	mux        *http.ServeMux
 	server     *http.Server
 }
 
-func NewServer(cfg *Config, db *sql.DB, bridge *Bridge, backfiller *TranscriptBackfiller) *Server {
-	s := &Server{cfg: cfg, db: db, bridge: bridge, backfiller: backfiller, mux: http.NewServeMux()}
+func NewServer(cfg *Config, db *sql.DB, bridge *Bridge, backfiller *TranscriptBackfiller, abSyncer *AddressBookSyncer) *Server {
+	s := &Server{cfg: cfg, db: db, bridge: bridge, backfiller: backfiller, abSyncer: abSyncer, mux: http.NewServeMux()}
 	s.registerRoutes()
 	s.server = &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.BridgeHost, cfg.BridgePort),
@@ -64,6 +65,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/presence/online", s.handleOnline)
 
 	s.mux.HandleFunc("POST /api/admin/backfill-transcripts", s.handleBackfillTranscripts)
+
+	// On-demand address-book resync. The startup pass already runs, but the
+	// operator adds and renames contacts on their phone all day and should not
+	// have to restart the bridge to see them. See address_book.go.
+	s.mux.HandleFunc("POST /api/admin/sync-address-book", s.handleSyncAddressBook)
 
 	// On-demand media download. Lets the receipts pipeline (and any other
 	// Python consumer) materialize a single message's bytes without
@@ -160,6 +166,7 @@ type healthcheckResponse struct {
 	Timestamp      int64          `json:"timestamp"`
 	Transcription  map[string]any `json:"transcription,omitempty"`
 	AliasCoverage  AliasCoverage  `json:"alias_coverage"`
+	AddressBook    AddressBookCoverage `json:"address_book"`
 }
 
 func (s *Server) handleHealthcheck(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +214,18 @@ func (s *Server) handleHealthcheck(w http.ResponseWriter, r *http.Request) {
 		log.Printf("healthcheck: alias coverage query failed: %v", covErr)
 	}
 
+	// Address-book coverage. contacts_with_address_book_name is the number of
+	// contacts findable by the name the operator knows them by rather than the
+	// name the contact chose. A zero here with source_present=true means the
+	// sync has not run or failed, and name searches will under-report.
+	abCov, abErr := computeAddressBookCoverage(r.Context(), s.db, s.cfg.AddressBookPath)
+	if abErr != nil {
+		log.Printf("healthcheck: address book coverage query failed: %v", abErr)
+	}
+	if s.abSyncer != nil {
+		abCov.Syncer = s.abSyncer.Stats()
+	}
+
 	writeJSON(w, http.StatusOK, healthcheckResponse{
 		Status:        "ok",
 		Version:       "0.3.0",
@@ -215,6 +234,7 @@ func (s *Server) handleHealthcheck(w http.ResponseWriter, r *http.Request) {
 		Timestamp:     time.Now().Unix(),
 		Transcription: tx,
 		AliasCoverage: cov,
+		AddressBook:   abCov,
 	})
 }
 
@@ -236,6 +256,29 @@ func (s *Server) handleBackfillTranscripts(w http.ResponseWriter, r *http.Reques
 		"enqueued":  n,
 		"timestamp": time.Now().Unix(),
 	})
+}
+
+// handleSyncAddressBook re-reads the local WhatsApp address book and refreshes
+// contacts.address_book_name plus the alias edges each row implies. Synchronous:
+// the pass is a few hundred rows against a snapshot copy and finishes in
+// milliseconds, so the caller gets real counts instead of "started".
+func (s *Server) handleSyncAddressBook(w http.ResponseWriter, r *http.Request) {
+	// Route through the syncer when there is one, so a manual trigger updates
+	// the same stats the periodic pass does and healthcheck stays truthful.
+	var (
+		res AddressBookSyncResult
+		err error
+	)
+	if s.abSyncer != nil {
+		res, err = s.abSyncer.SyncNow(r.Context())
+	} else {
+		res, err = SyncAddressBook(r.Context(), s.db, s.cfg.AddressBookPath)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "address book sync failed", Details: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 type statusResponse struct {
@@ -350,7 +393,13 @@ func (s *Server) handleAuthReconnect(w http.ResponseWriter, r *http.Request) {
 type chatRow struct {
 	JID              string `json:"jid"`
 	ChatType         string `json:"chat_type"`
+	// Name is the resolved display name: the operator's address-book name when
+	// one is known, otherwise the stored chats.name. The stored name is written
+	// from whichever pushname the last message carried, which on a direct chat
+	// is frequently the operator's own name — so preferring the address book
+	// here is what stops list_chats showing a wall of "Wynand".
 	Name             string `json:"name"`
+	AddressBookName  string `json:"address_book_name,omitempty"`
 	LastMessageTime  int64  `json:"last_message_time"`
 	LastMessagePreview string `json:"last_message_preview"`
 	UnreadCount      int    `json:"unread_count"`
@@ -371,13 +420,17 @@ func (s *Server) handleListChats(w http.ResponseWriter, r *http.Request) {
 	offset := parseIntDefault(q.Get("offset"), 0)
 	unreadOnly := q.Get("unread_only") == "true"
 
-	sqlStr := `SELECT jid, chat_type, COALESCE(name, ''), COALESCE(last_message_time, 0), COALESCE(last_message_preview, ''), unread_count
-	           FROM chats`
+	// LEFT JOIN, not a subquery: a chat with no contacts row (groups, and any
+	// direct chat the address book has never seen) must still be returned, just
+	// with an empty address_book_name.
+	sqlStr := `SELECT c.jid, c.chat_type, COALESCE(NULLIF(ct.address_book_name, ''), c.name, ''), COALESCE(ct.address_book_name, ''), COALESCE(c.last_message_time, 0), COALESCE(c.last_message_preview, ''), c.unread_count
+	           FROM chats c
+	           LEFT JOIN contacts ct ON ct.jid = c.jid`
 	args := []any{}
 	if unreadOnly {
-		sqlStr += ` WHERE unread_count > 0`
+		sqlStr += ` WHERE c.unread_count > 0`
 	}
-	sqlStr += ` ORDER BY last_message_time DESC LIMIT ? OFFSET ?`
+	sqlStr += ` ORDER BY c.last_message_time DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 
 	rows, err := s.db.QueryContext(r.Context(), sqlStr, args...)
@@ -390,7 +443,7 @@ func (s *Server) handleListChats(w http.ResponseWriter, r *http.Request) {
 	out := chatListResponse{Chats: []chatRow{}}
 	for rows.Next() {
 		var c chatRow
-		if err := rows.Scan(&c.JID, &c.ChatType, &c.Name, &c.LastMessageTime, &c.LastMessagePreview, &c.UnreadCount); err != nil {
+		if err := rows.Scan(&c.JID, &c.ChatType, &c.Name, &c.AddressBookName, &c.LastMessageTime, &c.LastMessagePreview, &c.UnreadCount); err != nil {
 			continue
 		}
 		out.Chats = append(out.Chats, c)
@@ -448,15 +501,21 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	var chat chatRow
 	{
 		args := jidsToArgs(allJIDs)
+		// Same address-book-first naming as handleListChats; a merged history
+		// returned under a chat labelled with the operator's own name is the
+		// exact confusion this whole path exists to remove.
 		query := fmt.Sprintf(`
-			SELECT jid, chat_type, COALESCE(name, ''), COALESCE(last_message_time, 0),
-			       COALESCE(last_message_preview, ''), unread_count
-			FROM chats WHERE jid IN (%s)
-			ORDER BY last_message_time DESC
+			SELECT c.jid, c.chat_type, COALESCE(NULLIF(ct.address_book_name, ''), c.name, ''),
+			       COALESCE(ct.address_book_name, ''), COALESCE(c.last_message_time, 0),
+			       COALESCE(c.last_message_preview, ''), c.unread_count
+			FROM chats c
+			LEFT JOIN contacts ct ON ct.jid = c.jid
+			WHERE c.jid IN (%s)
+			ORDER BY c.last_message_time DESC
 			LIMIT 1
 		`, inClausePlaceholders(len(allJIDs)))
 		_ = s.db.QueryRowContext(r.Context(), query, args...).Scan(
-			&chat.JID, &chat.ChatType, &chat.Name, &chat.LastMessageTime, &chat.LastMessagePreview, &chat.UnreadCount,
+			&chat.JID, &chat.ChatType, &chat.Name, &chat.AddressBookName, &chat.LastMessageTime, &chat.LastMessagePreview, &chat.UnreadCount,
 		)
 	}
 
@@ -506,8 +565,33 @@ type contactRow struct {
 	Phone          string   `json:"phone,omitempty"`
 	PushName       string   `json:"push_name"`
 	VerifiedName   string   `json:"verified_name,omitempty"`
+	// AddressBookName is the name the OPERATOR filed this contact under, from
+	// the local WhatsApp address book. Unlike push_name it is not chosen by the
+	// contact and is not overwritten by inbound messages. See address_book.go.
+	AddressBookName string  `json:"address_book_name,omitempty"`
+	// DisplayName is the one name a caller should show. Address-book name wins,
+	// then the Business verified name, then the contact's own pushname, then
+	// the bare phone number. Callers that render push_name directly will show
+	// the contact's self-chosen name even when a better one is known.
+	DisplayName    string   `json:"display_name"`
 	IsBusiness     bool     `json:"is_business"`
 	Aliases        []string `json:"aliases,omitempty"` // other JIDs known to refer to the same human
+}
+
+// displayName picks the best available name for a contact. Kept as a function
+// rather than a SQL COALESCE so both the search path and loadContactRow apply
+// exactly the same precedence.
+func (c *contactRow) fillDisplayName() {
+	switch {
+	case c.AddressBookName != "":
+		c.DisplayName = c.AddressBookName
+	case c.VerifiedName != "":
+		c.DisplayName = c.VerifiedName
+	case c.PushName != "":
+		c.DisplayName = c.PushName
+	default:
+		c.DisplayName = c.Phone
+	}
 }
 
 type contactListResponse struct {
@@ -534,13 +618,20 @@ func (s *Server) handleSearchContacts(w http.ResponseWriter, r *http.Request) {
 	// jid_aliases so callers see every JID known to refer to the same human
 	// (LID + phone-JID forms). Without this, a name search returns only the
 	// row whose stored push_name happens to match exactly, hiding the alias.
+	//
+	// address_book_normalized is matched FIRST and ordered ahead of everything
+	// else: it holds the name the operator filed the contact under, whereas
+	// normalized_name is derived from the contact's own pushname. Searching
+	// only the latter is why a contact could be present with years of history
+	// and still return zero matches by name.
+	like := "%" + norm + "%"
 	rows, err := s.db.QueryContext(r.Context(), `
-		SELECT jid, COALESCE(lid, ''), COALESCE(phone, ''), COALESCE(push_name, ''), COALESCE(verified_name, ''), is_business
+		SELECT jid, COALESCE(lid, ''), COALESCE(phone, ''), COALESCE(push_name, ''), COALESCE(verified_name, ''), COALESCE(address_book_name, ''), is_business
 		FROM contacts
-		WHERE normalized_name LIKE ? OR phone LIKE ? OR lid LIKE ?
-		ORDER BY updated_at DESC
+		WHERE address_book_normalized LIKE ? OR normalized_name LIKE ? OR phone LIKE ? OR lid LIKE ?
+		ORDER BY (address_book_normalized LIKE ?) DESC, updated_at DESC
 		LIMIT ?
-	`, "%"+norm+"%", "%"+query+"%", "%"+query+"%", limit)
+	`, like, like, "%"+query+"%", "%"+query+"%", like, limit)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "query failed", Details: err.Error()})
 		return
@@ -554,10 +645,11 @@ func (s *Server) handleSearchContacts(w http.ResponseWriter, r *http.Request) {
 	var matches []match
 	for rows.Next() {
 		var m match
-		if err := rows.Scan(&m.c.JID, &m.c.LID, &m.c.Phone, &m.c.PushName, &m.c.VerifiedName, &m.isBiz); err != nil {
+		if err := rows.Scan(&m.c.JID, &m.c.LID, &m.c.Phone, &m.c.PushName, &m.c.VerifiedName, &m.c.AddressBookName, &m.isBiz); err != nil {
 			continue
 		}
 		m.c.IsBusiness = m.isBiz == 1
+		m.c.fillDisplayName()
 		matches = append(matches, m)
 	}
 	rows.Close()
@@ -610,13 +702,14 @@ func loadContactRow(ctx context.Context, db *sql.DB, jid string) (contactRow, bo
 	var c contactRow
 	var isBiz int
 	err := db.QueryRowContext(ctx, `
-		SELECT jid, COALESCE(lid, ''), COALESCE(phone, ''), COALESCE(push_name, ''), COALESCE(verified_name, ''), is_business
+		SELECT jid, COALESCE(lid, ''), COALESCE(phone, ''), COALESCE(push_name, ''), COALESCE(verified_name, ''), COALESCE(address_book_name, ''), is_business
 		FROM contacts WHERE jid = ?
-	`, jid).Scan(&c.JID, &c.LID, &c.Phone, &c.PushName, &c.VerifiedName, &isBiz)
+	`, jid).Scan(&c.JID, &c.LID, &c.Phone, &c.PushName, &c.VerifiedName, &c.AddressBookName, &isBiz)
 	if err != nil {
 		return c, false
 	}
 	c.IsBusiness = isBiz == 1
+	c.fillDisplayName()
 	return c, true
 }
 

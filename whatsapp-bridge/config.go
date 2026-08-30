@@ -47,6 +47,18 @@ type Config struct {
 	CaptureReactions  bool
 	AutoDownloadMedia bool
 
+	// AddressBookPath points at the local WhatsApp Desktop address book
+	// (macOS: ContactsV2.sqlite in the WhatsApp group container). It is the
+	// only source on the machine that carries the name the OPERATOR knows a
+	// contact by; every name WhatsApp itself pushes is chosen by the contact.
+	// Empty disables the sync. See address_book.go.
+	AddressBookPath string
+	SyncAddressBook bool
+	// How often to re-read the address book. The bridge runs for weeks under a
+	// KeepAlive supervisor, so a startup-only sync leaves newly added contacts
+	// unfindable by name until the next restart.
+	AddressBookSyncIntervalSeconds int
+
 	// Voice-note transcript backfill sweeper. Periodically re-enqueues any
 	// voice/audio rows with media keys but NULL transcripts, so transient
 	// failures self-heal instead of leaving permanent NULLs.
@@ -94,6 +106,9 @@ func LoadConfig() (*Config, error) {
 		CaptureCalls:            getenvBool("WHATSAPP_CAPTURE_CALLS", true),
 		CaptureReactions:        getenvBool("WHATSAPP_CAPTURE_REACTIONS", true),
 		AutoDownloadMedia:       getenvBool("WHATSAPP_AUTO_DOWNLOAD_MEDIA", false),
+		AddressBookPath:         expandPath(getenv("WHATSAPP_ADDRESS_BOOK_PATH", defaultAddressBookPath(home)), home),
+		SyncAddressBook:         getenvBool("WHATSAPP_SYNC_ADDRESS_BOOK", true),
+		AddressBookSyncIntervalSeconds: getenvInt("WHATSAPP_ADDRESS_BOOK_SYNC_INTERVAL_SECONDS", 3600),
 		BackfillIntervalSeconds: getenvInt("WHATSAPP_BACKFILL_INTERVAL_SECONDS", 900),
 		BackfillWindowDays:      getenvInt("WHATSAPP_BACKFILL_WINDOW_DAYS", 14),
 	}

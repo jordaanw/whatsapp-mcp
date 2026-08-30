@@ -6,6 +6,7 @@ MCP tools to Claude. FastMCP + stdio transport.
 Tool categories (see SECURITY.md for risk-tier classification):
 
 - Read-only: search_contacts, list_messages, list_chats, get_chat, etc.
+- Recovery: request_chat_history.
 - Presence: mark_chat_read, send_typing_indicator, set_online_presence.
 - Draft (pre-send): send_message, send_file, send_audio_message, send_reply_quote, send_reaction.
 - Confirm: confirm_send (commits a previously-drafted send).
@@ -331,6 +332,10 @@ async def healthcheck() -> dict[str, Any]:
 async def list_chats(limit: int = 20, offset: int = 0, unread_only: bool = False) -> dict[str, Any]:
     """List WhatsApp chats with metadata. Sorted by most recent message time.
 
+    `name` is resolved through the local address book where possible, so direct
+    chats show the contact rather than whichever pushname the last message
+    carried (which is often the operator's own name).
+
     Args:
         limit: Max chats to return (default 20, max 200).
         offset: Pagination offset.
@@ -351,6 +356,17 @@ async def list_chats(limit: int = 20, offset: int = 0, unread_only: bool = False
 async def search_contacts(query: str, limit: int = 10) -> dict[str, Any]:
     """Find contacts by name or phone number. Accent-insensitive.
     "Muñoz" matches "munoz", "José" matches "jose", "Zürich" matches "zurich".
+
+    Matches the name the OPERATOR filed the contact under (address_book_name,
+    synced from the local WhatsApp address book) as well as the pushname the
+    contact chose for themselves, and ranks address-book matches first. Show
+    `display_name`, not `push_name`: it applies the right precedence
+    (address book, then Business verified name, then pushname, then phone).
+
+    An empty result is NOT evidence that no relationship exists. Check
+    healthcheck's `address_book` block: if `contacts_with_address_book_name`
+    is 0 while `source_present` is true, the sync has not run and name
+    searches are under-reporting.
     """
     start = time.time()
     params = {"q": query, "limit": limit}
@@ -413,6 +429,42 @@ async def list_messages(
         return result
     except Exception as e:  # noqa: BLE001
         _audit("list_messages", params, "failed", int((time.time() - start) * 1000), error=str(e))
+        raise
+
+
+@mcp.tool()
+async def request_chat_history(chat_jid: str, count: int = 50) -> dict[str, Any]:
+    """Ask WhatsApp to re-deliver older messages for a chat.
+
+    The request is asynchronous. A successful response means WhatsApp accepted
+    the request, not that the messages have already arrived. Wait briefly, then
+    call list_messages again. Re-delivered history can insert missing rows,
+    repair legacy empty/unsupported rows and enrich missing media fields.
+
+    Args:
+        chat_jid: The chat JID from list_chats or search_contacts.
+        count: Number of messages to request before the bridge's anchor
+               (default 50, maximum 200).
+    """
+    start = time.time()
+    body = {"chat_jid": chat_jid, "count": max(1, min(count, 200))}
+    try:
+        result = await _bridge_post("/api/admin/request-history", body)
+        _audit(
+            "request_chat_history",
+            body,
+            f"requested={result.get('requested_count')}",
+            int((time.time() - start) * 1000),
+        )
+        return result
+    except Exception as e:  # noqa: BLE001
+        _audit(
+            "request_chat_history",
+            body,
+            "failed",
+            int((time.time() - start) * 1000),
+            error=str(e),
+        )
         raise
 
 

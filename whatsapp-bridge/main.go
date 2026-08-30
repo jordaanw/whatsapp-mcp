@@ -146,6 +146,21 @@ func main() {
 	go backfiller.Run(ctx)
 	log.Printf("transcript backfiller started: interval=%ds window=%dd", cfg.BackfillIntervalSeconds, cfg.BackfillWindowDays)
 
+	// Address-book sync. Reads the operator's local WhatsApp address book and
+	// writes the names they filed contacts under into contacts.address_book_name,
+	// plus the (LID, phone-JID) alias edge each row proves. Runs BEFORE the
+	// whatsmeow alias backfill because it needs no WhatsApp connection and is a
+	// strictly better alias source. Non-fatal and skipped cleanly on a machine
+	// with no WhatsApp Desktop. See address_book.go.
+	var abSyncer *AddressBookSyncer
+	if cfg.SyncAddressBook {
+		abSyncer = NewAddressBookSyncer(db, cfg.AddressBookPath, cfg.AddressBookSyncIntervalSeconds)
+		go abSyncer.Run(ctx)
+		log.Printf("address book syncer started: interval=%ds path=%s", cfg.AddressBookSyncIntervalSeconds, cfg.AddressBookPath)
+	} else {
+		log.Printf("address book sync disabled (WHATSAPP_SYNC_ADDRESS_BOOK=false)")
+	}
+
 	// JID-alias backfill. Asks whatsmeow's local LID store for the alt form of
 	// every contact and records it in jid_aliases. Also repairs the legacy
 	// "LID stored as phone" rows. Runs once at startup, async so it can't
@@ -167,7 +182,7 @@ func main() {
 		log.Printf("jid alias backfill: %d new edges written, %d phone columns repaired", written, repaired)
 	}()
 
-	server := NewServer(cfg, db, bridge, backfiller)
+	server := NewServer(cfg, db, bridge, backfiller, abSyncer)
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)

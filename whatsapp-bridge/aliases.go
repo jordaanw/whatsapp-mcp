@@ -35,6 +35,33 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
+// aliasExecer is the subset of *sql.DB / *sql.Tx that alias writes need, so a
+// caller batching many edges (the address-book sync) can run them inside its
+// own transaction instead of one autocommit round-trip per edge.
+type aliasExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// recordJIDAliasStrings inserts a symmetric alias edge between two JID strings
+// and returns the number of rows actually inserted (0 when the edge was already
+// known, 2 for a new pair). No-ops when either side is empty or the two are
+// identical. Idempotent via PRIMARY KEY.
+func recordJIDAliasStrings(ctx context.Context, db aliasExecer, a, b, source string, ts int64) (int, error) {
+	if a == "" || b == "" || a == b {
+		return 0, nil
+	}
+	res, err := db.ExecContext(ctx, `
+		INSERT INTO jid_aliases (jid_a, jid_b, discovered_at, source)
+		VALUES (?, ?, ?, ?), (?, ?, ?, ?)
+		ON CONFLICT(jid_a, jid_b) DO NOTHING
+	`, a, b, ts, source, b, a, ts, source)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // recordJIDAlias inserts a symmetric alias edge between two JIDs. No-ops when
 // either side is empty / identical. Idempotent via PRIMARY KEY.
 func recordJIDAlias(ctx context.Context, db *sql.DB, a, b types.JID, source string, ts int64) {
@@ -43,15 +70,7 @@ func recordJIDAlias(ctx context.Context, db *sql.DB, a, b types.JID, source stri
 	}
 	aStr := a.String()
 	bStr := b.String()
-	if aStr == "" || bStr == "" || aStr == bStr {
-		return
-	}
-	_, err := db.ExecContext(ctx, `
-		INSERT INTO jid_aliases (jid_a, jid_b, discovered_at, source)
-		VALUES (?, ?, ?, ?), (?, ?, ?, ?)
-		ON CONFLICT(jid_a, jid_b) DO NOTHING
-	`, aStr, bStr, ts, source, bStr, aStr, ts, source)
-	if err != nil {
+	if _, err := recordJIDAliasStrings(ctx, db, aStr, bStr, source, ts); err != nil {
 		log.Printf("recordJIDAlias: insert failed (%s ↔ %s): %v", aStr, bStr, err)
 	}
 }
