@@ -477,6 +477,7 @@ type messageListResponse struct {
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	chatJID := q.Get("chat_jid")
+	before := q.Get("before")
 	if chatJID == "" {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "chat_jid required"})
 		return
@@ -519,16 +520,41 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
-	args := append(jidsToArgs(allJIDs), limit)
+	args := jidsToArgs(allJIDs)
 	query := fmt.Sprintf(`
 		SELECT id, chat_jid, COALESCE(sender_jid, ''), COALESCE(sender_display, ''), timestamp, type,
 		       COALESCE(scrubbed_text, COALESCE(content_text, '')),
 		       is_from_me, voice_note_transcript, COALESCE(quoted_message_id, '')
 		FROM messages
 		WHERE chat_jid IN (%s)
-		ORDER BY timestamp DESC
-		LIMIT ?
 	`, inClausePlaceholders(len(allJIDs)))
+
+	// `before` is a message ID, as exposed by the Python MCP tool. Resolve it
+	// to a timestamp and use the pair (timestamp, id) as a stable keyset
+	// cursor. Ordering by timestamp alone is ambiguous when several messages
+	// share a second, which can otherwise duplicate or skip rows between pages.
+	if before != "" {
+		anchorArgs := append(jidsToArgs(allJIDs), before)
+		var beforeTimestamp int64
+		anchorQuery := fmt.Sprintf(`
+			SELECT timestamp
+			FROM messages
+			WHERE chat_jid IN (%s) AND id = ?
+		`, inClausePlaceholders(len(allJIDs)))
+		err := s.db.QueryRowContext(r.Context(), anchorQuery, anchorArgs...).Scan(&beforeTimestamp)
+		if err == sql.ErrNoRows {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "before message not found for chat"})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "cursor lookup failed", Details: err.Error()})
+			return
+		}
+		query += ` AND (timestamp < ? OR (timestamp = ? AND id < ?))`
+		args = append(args, beforeTimestamp, beforeTimestamp, before)
+	}
+	query += ` ORDER BY timestamp DESC, id DESC LIMIT ?`
+	args = append(args, limit)
 
 	rows, err := s.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
