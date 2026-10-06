@@ -100,22 +100,7 @@ func fieldsFrom(m downloadable) mediaFields {
 // extractDownloadableFields pulls the download-relevant fields out of any
 // media-bearing message. Returns ok=false for text/system/reaction/etc.
 func extractDownloadableFields(evt *events.Message) (mediaFields, bool) {
-	if m := evt.Message.GetImageMessage(); m != nil {
-		return fieldsFrom(m), true
-	}
-	if m := evt.Message.GetVideoMessage(); m != nil {
-		return fieldsFrom(m), true
-	}
-	if m := evt.Message.GetDocumentMessage(); m != nil {
-		return fieldsFrom(m), true
-	}
-	if m := evt.Message.GetAudioMessage(); m != nil {
-		return fieldsFrom(m), true
-	}
-	if m := evt.Message.GetStickerMessage(); m != nil {
-		return fieldsFrom(m), true
-	}
-	return mediaFields{}, false
+	return extractFromMessage(evt.Message)
 }
 
 // DownloadMedia fetches + decrypts the media bytes for a stored message,
@@ -126,11 +111,11 @@ func extractDownloadableFields(evt *events.Message) (mediaFields, bool) {
 // on disk, returns the existing path without re-downloading.
 func (b *Bridge) DownloadMedia(ctx context.Context, messageID string) (path, mimeType string, size int64, err error) {
 	var (
-		msgType                          string
-		mediaPath                        sql.NullString
-		mediaKey, mediaEncSha, mediaSha  []byte
-		directPath, mediaURL, mediaMime  sql.NullString
-		fileLength, mediaKeyTimestamp    sql.NullInt64
+		msgType                         string
+		mediaPath                       sql.NullString
+		mediaKey, mediaEncSha, mediaSha []byte
+		directPath, mediaURL, mediaMime sql.NullString
+		fileLength, mediaKeyTimestamp   sql.NullInt64
 	)
 	row := b.db.QueryRowContext(ctx, `
 		SELECT type, media_path, media_key, media_direct_path, media_url,

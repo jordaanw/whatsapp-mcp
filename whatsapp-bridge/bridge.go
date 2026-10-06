@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -257,7 +258,81 @@ func (b *Bridge) onMessage(evt *events.Message) {
 		INSERT INTO messages (id, chat_jid, sender_jid, sender_display, timestamp, type, content_text, content_normalized, is_from_me, scrubbed_text, scrub_flags_json,
 			media_key, media_direct_path, media_url, media_enc_sha256, media_sha256, media_file_length, media_key_timestamp, media_mime)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO NOTHING
+		ON CONFLICT(id) DO UPDATE SET
+			sender_jid = COALESCE(NULLIF(messages.sender_jid, ''), excluded.sender_jid),
+			sender_display = COALESCE(NULLIF(messages.sender_display, ''), excluded.sender_display),
+			type = CASE
+				WHEN (
+					COALESCE(messages.content_text, '') = ''
+					OR messages.content_text LIKE '[unsupported: %]'
+				)
+				AND excluded.content_text <> ''
+				AND excluded.content_text NOT LIKE '[unsupported: %]'
+				THEN excluded.type ELSE messages.type
+			END,
+			content_text = CASE
+				WHEN (
+					COALESCE(messages.content_text, '') = ''
+					OR messages.content_text LIKE '[unsupported: %]'
+				)
+				AND excluded.content_text <> ''
+				AND excluded.content_text NOT LIKE '[unsupported: %]'
+				THEN excluded.content_text ELSE messages.content_text
+			END,
+			content_normalized = CASE
+				WHEN (
+					COALESCE(messages.content_text, '') = ''
+					OR messages.content_text LIKE '[unsupported: %]'
+				)
+				AND excluded.content_text <> ''
+				AND excluded.content_text NOT LIKE '[unsupported: %]'
+				THEN excluded.content_normalized ELSE messages.content_normalized
+			END,
+			scrubbed_text = CASE
+				WHEN (
+					COALESCE(messages.content_text, '') = ''
+					OR messages.content_text LIKE '[unsupported: %]'
+				)
+				AND excluded.content_text <> ''
+				AND excluded.content_text NOT LIKE '[unsupported: %]'
+				THEN excluded.scrubbed_text ELSE messages.scrubbed_text
+			END,
+			scrub_flags_json = CASE
+				WHEN (
+					COALESCE(messages.content_text, '') = ''
+					OR messages.content_text LIKE '[unsupported: %]'
+				)
+				AND excluded.content_text <> ''
+				AND excluded.content_text NOT LIKE '[unsupported: %]'
+				THEN excluded.scrub_flags_json ELSE messages.scrub_flags_json
+			END,
+			media_key = COALESCE(messages.media_key, excluded.media_key),
+			media_direct_path = COALESCE(messages.media_direct_path, excluded.media_direct_path),
+			media_url = COALESCE(messages.media_url, excluded.media_url),
+			media_enc_sha256 = COALESCE(messages.media_enc_sha256, excluded.media_enc_sha256),
+			media_sha256 = COALESCE(messages.media_sha256, excluded.media_sha256),
+			media_file_length = COALESCE(messages.media_file_length, excluded.media_file_length),
+			media_key_timestamp = COALESCE(messages.media_key_timestamp, excluded.media_key_timestamp),
+			media_mime = COALESCE(messages.media_mime, excluded.media_mime)
+		WHERE
+			(
+				(
+					COALESCE(messages.content_text, '') = ''
+					OR messages.content_text LIKE '[unsupported: %]'
+				)
+				AND excluded.content_text <> ''
+				AND excluded.content_text NOT LIKE '[unsupported: %]'
+			)
+			OR (COALESCE(messages.sender_jid, '') = '' AND excluded.sender_jid <> '')
+			OR (COALESCE(messages.sender_display, '') = '' AND excluded.sender_display <> '')
+			OR (messages.media_key IS NULL AND excluded.media_key IS NOT NULL)
+			OR (messages.media_direct_path IS NULL AND excluded.media_direct_path IS NOT NULL)
+			OR (messages.media_url IS NULL AND excluded.media_url IS NOT NULL)
+			OR (messages.media_enc_sha256 IS NULL AND excluded.media_enc_sha256 IS NOT NULL)
+			OR (messages.media_sha256 IS NULL AND excluded.media_sha256 IS NOT NULL)
+			OR (messages.media_file_length IS NULL AND excluded.media_file_length IS NOT NULL)
+			OR (messages.media_key_timestamp IS NULL AND excluded.media_key_timestamp IS NOT NULL)
+			OR (messages.media_mime IS NULL AND excluded.media_mime IS NOT NULL)
 	`, id, chatJID, senderJID, senderDisplay, ts, msgType, content, normalized,
 		boolToInt(evt.Info.IsFromMe), scrubbed, ScrubFlagsJSON(flags),
 		mfields.MediaKey, mfields.MediaDirectPath, mfields.MediaURL,
@@ -380,8 +455,45 @@ func chatTypeFromJID(j types.JID) string {
 	}
 }
 
+// unwrapMessage peels WhatsApp's content-bearing envelope messages before
+// extractMessageContent classifies the payload. These wrappers are transport
+// or lifecycle metadata, not the user-visible message type. Without unwrapping
+// them, ordinary text and captions can be stored as unsupported markers.
+//
+// The depth guard is defensive against malformed recursive protobufs.
+func unwrapMessage(m *waE2E.Message) *waE2E.Message {
+	for depth := 0; m != nil && depth < 16; depth++ {
+		var inner *waE2E.Message
+		switch {
+		case m.GetDeviceSentMessage() != nil:
+			inner = m.GetDeviceSentMessage().GetMessage()
+		case m.GetViewOnceMessage() != nil:
+			inner = m.GetViewOnceMessage().GetMessage()
+		case m.GetEphemeralMessage() != nil:
+			inner = m.GetEphemeralMessage().GetMessage()
+		case m.GetDocumentWithCaptionMessage() != nil:
+			inner = m.GetDocumentWithCaptionMessage().GetMessage()
+		case m.GetViewOnceMessageV2() != nil:
+			inner = m.GetViewOnceMessageV2().GetMessage()
+		case m.GetEditedMessage() != nil:
+			inner = m.GetEditedMessage().GetMessage()
+		case m.GetViewOnceMessageV2Extension() != nil:
+			inner = m.GetViewOnceMessageV2Extension().GetMessage()
+		case m.GetGroupMentionedMessage() != nil:
+			inner = m.GetGroupMentionedMessage().GetMessage()
+		default:
+			return m
+		}
+		if inner == nil || inner == m {
+			return m
+		}
+		m = inner
+	}
+	return m
+}
+
 func extractContent(evt *events.Message) (text, msgType string) {
-	m := evt.Message
+	m := unwrapMessage(evt.Message)
 	switch {
 	case m.GetConversation() != "":
 		return m.GetConversation(), "text"
