@@ -181,6 +181,8 @@ func run(args []string) int {
 	transcriber := NewTranscriber(cfg, db)
 	defer transcriber.Close()
 
+	refreshWebClientVersion(ctx, nil)
+
 	applyDeviceProps(cfg)
 	bridge, err := NewBridge(ctx, cfg, db, dbKey, transcriber)
 	if err != nil {
