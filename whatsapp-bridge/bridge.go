@@ -151,7 +151,11 @@ func (b *Bridge) handleEvent(raw interface{}) {
 	case *events.Connected:
 		b.mu.Lock()
 		b.connected = true
-		if b.authenticated {
+		// Connected is emitted after successful authentication, including
+		// recovery after startup failed before RunAuth set these fields.
+		if b.client != nil && b.client.Store.ID != nil {
+			b.authenticated = true
+			b.deviceJID = b.client.Store.ID.String()
 			b.authState = AuthStatePaired
 		}
 		b.mu.Unlock()

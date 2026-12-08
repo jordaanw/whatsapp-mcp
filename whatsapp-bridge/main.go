@@ -129,6 +129,8 @@ func main() {
 	transcriber := NewTranscriber(cfg, db)
 	defer transcriber.Close()
 
+	refreshWebClientVersion(ctx, nil)
+
 	bridge, err := NewBridge(ctx, cfg, db, dbKey, transcriber)
 	if err != nil {
 		log.Fatalf("bridge init: %v", err)
@@ -200,11 +202,7 @@ func main() {
 	// first-run pairing — a supervisor drives /api/auth/* exactly then, and
 	// the terminal QR loop re-requests fresh codes on timeout instead of
 	// killing the process (auth.go). Auth errors no longer take the API down.
-	go func() {
-		if err := bridge.RunAuth(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("auth: %v — HTTP API stays up; POST /api/auth/reconnect to retry", err)
-		}
-	}()
+	go retryAuthentication(ctx, bridge.RunAuth, 5*time.Second, time.Minute)
 
 	log.Printf("HTTP server listening on http://%s:%d", cfg.BridgeHost, cfg.BridgePort)
 	if err := server.ListenAndServe(ctx); err != nil {
